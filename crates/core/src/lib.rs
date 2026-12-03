@@ -16,6 +16,7 @@
 //! [`proto`] for the wire format and [`Invite`] for handing all of this to
 //! somebody in one paste.
 
+pub mod attachment;
 pub mod crypto;
 pub mod identity;
 pub mod invite;
@@ -23,6 +24,7 @@ pub mod key;
 pub mod proto;
 pub mod vault;
 
+pub use attachment::FileRef;
 pub use crypto::{open, seal};
 pub use identity::{Identity, Signed, Signer};
 pub use invite::Invite;

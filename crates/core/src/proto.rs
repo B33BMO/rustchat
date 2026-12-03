@@ -44,6 +44,12 @@ pub enum ClientMsg {
     Signal { env: SealedEnvelope },
     /// Keepalive.
     Ping,
+    /// Asks for permission to upload one encrypted file of `size` bytes
+    /// (ciphertext) to this room's blob store. Answered with
+    /// [`RelayMsg::BlobTicket`] or [`RelayMsg::BlobDenied`]. Only sent to
+    /// relays whose [`RelayMsg::Welcome`] advertised `blobs`; an older relay
+    /// would ignore it anyway.
+    BlobTicket { size: u64 },
 }
 
 /// Relay to client.
@@ -54,7 +60,13 @@ pub enum RelayMsg {
     Challenge { v: u16, nonce: String },
     /// Handshake accepted and the room joined. `occupants` counts sockets in
     /// *this room*, including this one.
-    Welcome { occupants: usize },
+    Welcome {
+        occupants: usize,
+        /// Present when this relay stores encrypted files. Older clients
+        /// ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blobs: Option<BlobInfo>,
+    },
     /// Recent traffic, oldest first, replayed on join.
     History { envs: Vec<SealedEnvelope> },
     /// A sealed payload from some member of the room.
@@ -66,6 +78,25 @@ pub enum RelayMsg {
     Error { reason: String },
     /// Keepalive response.
     Pong,
+    /// Permission to upload one blob: `PUT /blob/<id>` with
+    /// `Authorization: Bearer <ticket>` and at most `max` bytes, within a few
+    /// minutes. Single use.
+    BlobTicket {
+        id: String,
+        ticket: String,
+        max: u64,
+    },
+    /// An upload was refused. Unlike [`RelayMsg::Error`] this is not terminal.
+    BlobDenied { reason: String },
+}
+
+/// What a relay's blob store accepts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobInfo {
+    /// Largest file, in plaintext bytes.
+    pub max: u64,
+    /// Days a file is kept.
+    pub days: u64,
 }
 
 /// The inner, sealed payload.
@@ -151,6 +182,7 @@ pub fn signed_size(payload: &Payload) -> usize {
             pk: b64.encode([0u8; crate::identity::PUBLIC_BYTES]),
             s: b64.encode([0u8; crate::identity::SIGNATURE_BYTES]),
         }),
+        att: None,
     })
 }
 
@@ -320,6 +352,7 @@ mod tests {
         let signed = crate::Signed {
             sig: Some(id.sign(&[1; 32], &payload)),
             payload: payload.clone(),
+            att: None,
         };
         assert_eq!(signed_size(&payload), envelope_size(&signed));
     }
