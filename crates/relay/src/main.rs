@@ -13,6 +13,7 @@
 //! access key can open rooms, and the access key is meant to be handed around,
 //! so the relay assumes its own users may misbehave.
 
+mod blobs;
 mod store;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -37,6 +38,7 @@ use rustchat_core::{
 };
 use tokio::sync::{Mutex, broadcast};
 
+use crate::blobs::Blobs;
 use crate::store::Store;
 
 /// A client gets this long to answer the challenge before being dropped.
@@ -122,6 +124,25 @@ struct Args {
     /// Clients ping every 30s, so the default allows three missed pings.
     #[arg(long, env = "RUSTCHAT_IDLE_TIMEOUT", default_value_t = 90)]
     idle_timeout: u64,
+
+    /// Largest encrypted file a client may upload, in MB. Files are only
+    /// stored with --data-dir; 0 turns file storage off.
+    ///
+    /// Clients encrypt files before uploading, under keys that travel only
+    /// inside sealed room messages, so the relay stores ciphertext it cannot
+    /// read. Files are kept for --retention-days.
+    #[arg(long, env = "RUSTCHAT_MAX_FILE_MB", default_value_t = 50)]
+    max_file_mb: u64,
+
+    /// Total encrypted file storage across every room, in MB. Past it, the
+    /// oldest files are dropped to make space.
+    #[arg(long, env = "RUSTCHAT_FILE_QUOTA_MB", default_value_t = 2048)]
+    file_quota_mb: u64,
+
+    /// File storage per room, in MB, so one busy room can't push every other
+    /// room's files out. A room past it loses its own oldest files first.
+    #[arg(long, env = "RUSTCHAT_ROOM_FILE_QUOTA_MB", default_value_t = 512)]
+    room_file_quota_mb: u64,
 }
 
 /// What travels on a room's broadcast channel.
@@ -286,6 +307,8 @@ struct AppState {
     idle_timeout: Duration,
     /// Where room backlogs are kept across restarts, if anywhere.
     store: Option<Store>,
+    /// Encrypted file storage, when enabled.
+    blobs: Option<Blobs>,
     /// Rejections are counted and reported periodically rather than logged
     /// one per line. Anything scanning a public address will knock constantly,
     /// and a line each drowns every event worth reading.
@@ -339,6 +362,16 @@ impl AppState {
             rooms.remove(&id);
         }
 
+        if let Some(blobs) = &self.blobs {
+            let removed = blobs.sweep();
+            if removed > 0 {
+                eprintln!(
+                    "dropped {removed} file{} past retention",
+                    if removed == 1 { "" } else { "s" }
+                );
+            }
+        }
+
         if let Some(store) = &self.store {
             // Still under the rooms lock, so a room can't be read back from a
             // file in the moment between deciding to delete it and doing so.
@@ -382,6 +415,32 @@ async fn main() -> Result<()> {
         None => "memory only".to_string(),
     };
 
+    let blobs = match (&store, args.max_file_mb) {
+        (Some(store), mb) if mb > 0 => Some(
+            Blobs::open(
+                store.dir(),
+                mb * 1_000_000,
+                args.file_quota_mb.saturating_mul(1_000_000),
+                args.room_file_quota_mb.saturating_mul(1_000_000),
+                Duration::from_secs(args.retention_days.saturating_mul(86_400)),
+            )
+            .context("opening file storage")?,
+        ),
+        _ => None,
+    };
+    let files = match &blobs {
+        Some(blobs) => {
+            let (count, bytes) = blobs.count();
+            format!(
+                "files up to {} MB, {count} stored ({} MB of {} MB)",
+                args.max_file_mb,
+                bytes / 1_000_000,
+                args.file_quota_mb
+            )
+        }
+        None => "no file storage".to_string(),
+    };
+
     let state = Arc::new(AppState {
         auth_key,
         history_limit: args.history,
@@ -389,6 +448,7 @@ async fn main() -> Result<()> {
         max_rooms: args.max_rooms,
         idle_timeout: Duration::from_secs(args.idle_timeout),
         store,
+        blobs,
         rejections: RejectionLog::new(REJECTION_REPORT_INTERVAL),
         rooms: Mutex::new(HashMap::new()),
         connections: AtomicUsize::new(0),
@@ -408,6 +468,10 @@ async fn main() -> Result<()> {
     let app = Router::new()
         .route("/ws", get(ws_handler))
         .route("/health", get(health))
+        .route(
+            "/blob/{id}",
+            get(blob_get).put(blob_put).options(blob_preflight),
+        )
         .with_state(state.clone());
 
     let listener = tokio::net::TcpListener::bind(args.bind)
@@ -418,7 +482,7 @@ async fn main() -> Result<()> {
     let bound = listener.local_addr().context("reading the bound address")?;
     eprintln!(
         "rustchat-relay v{} listening on {bound} (protocol v{PROTOCOL_VERSION}, \
-         history {}/room ({persistence}), max conns {}, max rooms {}, idle timeout {}s)",
+         history {}/room ({persistence}), {files}, max conns {}, max rooms {}, idle timeout {}s)",
         env!("CARGO_PKG_VERSION"),
         args.history,
         args.max_conns,
@@ -436,6 +500,154 @@ async fn main() -> Result<()> {
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
     eprintln!("shutting down");
+}
+
+/// Headers every blob response carries. Uploads come from web clients served
+/// from another origin, so CORS is open — safe, because an upload needs a
+/// ticket and a download is ciphertext. Everything else tells a browser never
+/// to treat the bytes as anything but an opaque download.
+fn blob_headers(mut response: axum::response::Response) -> axum::response::Response {
+    use axum::http::HeaderValue;
+    let h = response.headers_mut();
+    for (name, value) in [
+        ("access-control-allow-origin", "*"),
+        ("access-control-allow-methods", "GET, PUT, OPTIONS"),
+        (
+            "access-control-allow-headers",
+            "authorization, content-type",
+        ),
+        ("access-control-max-age", "600"),
+        ("x-content-type-options", "nosniff"),
+        ("content-security-policy", "default-src 'none'; sandbox"),
+        ("cross-origin-resource-policy", "cross-origin"),
+        ("referrer-policy", "no-referrer"),
+    ] {
+        h.insert(name, HeaderValue::from_static(value));
+    }
+    response
+}
+
+async fn blob_preflight() -> axum::response::Response {
+    blob_headers(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Serves one encrypted file. No auth: the id is 128 random bits, and the
+/// bytes are useless without the key from a sealed room message.
+async fn blob_get(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> axum::response::Response {
+    let Some((path, size)) = state.blobs.as_ref().and_then(|b| b.locate(&id)) else {
+        return blob_headers((StatusCode::NOT_FOUND, "no such file").into_response());
+    };
+    let Ok(file) = tokio::fs::File::open(&path).await else {
+        return blob_headers((StatusCode::NOT_FOUND, "no such file").into_response());
+    };
+    let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file));
+    let mut response = body.into_response();
+    let h = response.headers_mut();
+    h.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/octet-stream"),
+    );
+    h.insert(axum::http::header::CONTENT_LENGTH, size.into());
+    h.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("private, max-age=86400, immutable"),
+    );
+    h.insert(
+        axum::http::header::CONTENT_DISPOSITION,
+        axum::http::HeaderValue::from_static("attachment"),
+    );
+    blob_headers(response)
+}
+
+/// Receives one encrypted file against a ticket from the room's socket.
+async fn blob_put(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Body,
+) -> axum::response::Response {
+    let reply = |code: StatusCode, msg: &'static str| blob_headers((code, msg).into_response());
+    let Some(blobs) = &state.blobs else {
+        return reply(StatusCode::NOT_FOUND, "this relay doesn't store files");
+    };
+    let token = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    let Some(ticket) = blobs.redeem(token, &id) else {
+        return reply(StatusCode::UNAUTHORIZED, "missing, used or expired ticket");
+    };
+    let Ok(partial) = blobs.partial_path(&ticket) else {
+        return reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not store the file",
+        );
+    };
+
+    let result: Result<u64, (StatusCode, &'static str)> = async {
+        use tokio::io::AsyncWriteExt;
+        let fail = |_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not store the file",
+            )
+        };
+        let mut file = tokio::fs::File::create(&partial).await.map_err(fail)?;
+        let mut stream = body.into_data_stream();
+        let mut written: u64 = 0;
+        let mut head: Vec<u8> = Vec::with_capacity(4);
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| (StatusCode::BAD_REQUEST, "upload interrupted"))?;
+            written += chunk.len() as u64;
+            if written > ticket.max {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "larger than the ticket allows",
+                ));
+            }
+            if head.len() < 4 {
+                head.extend(chunk.iter().take(4 - head.len()));
+            }
+            file.write_all(&chunk).await.map_err(fail)?;
+        }
+        // The relay can't check ciphertext, but it can refuse to be a plain
+        // file host: anything stored must at least look like a sealed blob,
+        // and be exactly the size it reserved.
+        if written != ticket.max || head.as_slice() != b"RCB1" {
+            return Err((StatusCode::BAD_REQUEST, "not a sealed rustchat file"));
+        }
+        file.sync_all().await.map_err(fail)?;
+        Ok(written)
+    }
+    .await;
+
+    match result.and_then(|size| {
+        blobs
+            .commit(&ticket, &partial, size)
+            .map(|()| size)
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not store the file",
+                )
+            })
+    }) {
+        Ok(size) => blob_headers(
+            (
+                StatusCode::CREATED,
+                axum::Json(serde_json::json!({ "id": ticket.id, "size": size })),
+            )
+                .into_response(),
+        ),
+        Err((code, msg)) => {
+            let _ = tokio::fs::remove_file(&partial).await;
+            reply(code, msg)
+        }
+    }
 }
 
 /// Reports liveness and coarse load. Deliberately says nothing about who is
@@ -534,7 +746,14 @@ async fn serve_socket(socket: WebSocket, state: Arc<AppState>) -> Result<()> {
     let mut rx = room.tx.subscribe();
     let occupants = room.occupants();
 
-    send(&mut sink, &RelayMsg::Welcome { occupants }).await?;
+    let blobs = state
+        .blobs
+        .as_ref()
+        .map(|b| rustchat_core::proto::BlobInfo {
+            max: b.max_plain,
+            days: b.retention.as_secs() / 86_400,
+        });
+    send(&mut sink, &RelayMsg::Welcome { occupants, blobs }).await?;
 
     if state.history_limit > 0 {
         let envs = room.history.lock().await.snapshot();
@@ -634,6 +853,21 @@ async fn serve_socket(socket: WebSocket, state: Arc<AppState>) -> Result<()> {
                                 let _ = room.tx.send(Broadcast::Envelope(env));
                             }
                             ClientMsg::Ping => send(&mut sink, &RelayMsg::Pong).await?,
+                            ClientMsg::BlobTicket { size } => {
+                                let reply = match &state.blobs {
+                                    None => RelayMsg::BlobDenied {
+                                        reason: "this relay doesn't store files".into(),
+                                    },
+                                    Some(_) if !bucket.take() => RelayMsg::BlobDenied {
+                                        reason: "slow down".into(),
+                                    },
+                                    Some(blobs) => match blobs.ticket(admitted.room_id, size) {
+                                        Ok((id, ticket, max)) => RelayMsg::BlobTicket { id, ticket, max },
+                                        Err(reason) => RelayMsg::BlobDenied { reason },
+                                    },
+                                };
+                                send(&mut sink, &reply).await?;
+                            }
                             ClientMsg::Auth { .. } => {} // Already past that.
                         }
                     }
@@ -994,6 +1228,7 @@ mod tests {
             max_rooms,
             idle_timeout: Duration::from_secs(90),
             store: None,
+            blobs: None,
             rejections: RejectionLog::new(REJECTION_REPORT_INTERVAL),
             rooms: Mutex::new(HashMap::new()),
             connections: AtomicUsize::new(0),

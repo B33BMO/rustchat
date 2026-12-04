@@ -194,7 +194,7 @@ async fn session(
         .await?
         .ok_or_else(|| anyhow::anyhow!("relay closed during the handshake"))?;
     let occupants = match welcome {
-        RelayMsg::Welcome { occupants } => occupants,
+        RelayMsg::Welcome { occupants, .. } => occupants,
         // Auth now covers relay access only, so a rejection means the access
         // key is wrong — never the room key, which the relay cannot check.
         RelayMsg::Error { reason } => {
@@ -212,75 +212,77 @@ async fn session(
 
     loop {
         tokio::select! {
-            incoming = next_relay_msg(&mut source) => {
-                let Some(msg) = incoming? else {
-                    return Ok(Outcome::Dropped("relay closed the connection".into()));
-                };
-                match msg {
-                    RelayMsg::Msg { env } => {
-                        if let Some(p) = open_envelope(&conn.room, &env) {
-                            let _ = ev_tx.send(NetEvent::Payload(p)).await;
+                    incoming = next_relay_msg(&mut source) => {
+                        let Some(msg) = incoming? else {
+                            return Ok(Outcome::Dropped("relay closed the connection".into()));
+                        };
+                        match msg {
+                            RelayMsg::Msg { env } => {
+                                if let Some(p) = open_envelope(&conn.room, &env) {
+                                    let _ = ev_tx.send(NetEvent::Payload(p)).await;
+                                }
+                            }
+                            RelayMsg::History { envs } => {
+                                let payloads: Vec<Incoming> = envs
+                                    .iter()
+                                    .filter_map(|env| open_envelope(&conn.room, env))
+                                    .collect();
+                                if !payloads.is_empty() {
+                                    let _ = ev_tx.send(NetEvent::History(payloads)).await;
+                                }
+                            }
+                            RelayMsg::Occupants { occupants } => {
+                                let _ = ev_tx.send(NetEvent::Occupants(occupants)).await;
+                            }
+                            RelayMsg::Error { reason } => {
+                                return Ok(Outcome::Dropped(reason));
+                            }
+                            // The TUI doesn't upload files (yet), so it never asks.
+                            RelayMsg::Pong | RelayMsg::BlobTicket { .. } | RelayMsg::BlobDenied { .. } => {}
+                            RelayMsg::Challenge { .. } | RelayMsg::Welcome { .. } => {
+                                let _ = ev_tx
+                                    .send(NetEvent::Notice("relay repeated its handshake".into()))
+                                    .await;
+                            }
                         }
                     }
-                    RelayMsg::History { envs } => {
-                        let payloads: Vec<Incoming> = envs
-                            .iter()
-                            .filter_map(|env| open_envelope(&conn.room, env))
-                            .collect();
-                        if !payloads.is_empty() {
-                            let _ = ev_tx.send(NetEvent::History(payloads)).await;
+
+                    cmd = cmd_rx.recv() => match cmd {
+                        Some(NetCmd::Send(payload)) => {
+                            // The UI checks first; this is the backstop, because the
+                            // relay's answer to an over-size envelope is silence.
+                            if !rustchat_core::proto::fits(&payload) {
+                                let _ = ev_tx
+                                    .send(NetEvent::Notice("That was too long to send; it didn't go out.".into()))
+                                    .await;
+                                continue;
+                            }
+                            let transient = payload.is_transient();
+                            let signed = Signed {
+                                sig: Some(conn.identity.sign(&conn.room.room_id, &payload)),
+                                payload,
+                                                    att: None,
+        };
+                            let json = serde_json::to_vec(&signed)?;
+                            let (nonce, ciphertext) = seal(&conn.room.msg, &json)?;
+                            let env = SealedEnvelope { n: b64(&nonce), c: b64(&ciphertext) };
+                            let msg = if transient {
+                                ClientMsg::Signal { env }
+                            } else {
+                                ClientMsg::Send { env }
+                            };
+                            send(&mut sink, &msg).await?;
                         }
-                    }
-                    RelayMsg::Occupants { occupants } => {
-                        let _ = ev_tx.send(NetEvent::Occupants(occupants)).await;
-                    }
-                    RelayMsg::Error { reason } => {
-                        return Ok(Outcome::Dropped(reason));
-                    }
-                    RelayMsg::Pong => {}
-                    RelayMsg::Challenge { .. } | RelayMsg::Welcome { .. } => {
-                        let _ = ev_tx
-                            .send(NetEvent::Notice("relay repeated its handshake".into()))
-                            .await;
-                    }
-                }
-            }
+                        Some(NetCmd::Shutdown) | None => {
+                            let _ = sink.close().await;
+                            return Ok(Outcome::Quit);
+                        }
+                    },
 
-            cmd = cmd_rx.recv() => match cmd {
-                Some(NetCmd::Send(payload)) => {
-                    // The UI checks first; this is the backstop, because the
-                    // relay's answer to an over-size envelope is silence.
-                    if !rustchat_core::proto::fits(&payload) {
-                        let _ = ev_tx
-                            .send(NetEvent::Notice("That was too long to send; it didn't go out.".into()))
-                            .await;
-                        continue;
+                    _ = keepalive.tick() => {
+                        send(&mut sink, &ClientMsg::Ping).await?;
                     }
-                    let transient = payload.is_transient();
-                    let signed = Signed {
-                        sig: Some(conn.identity.sign(&conn.room.room_id, &payload)),
-                        payload,
-                    };
-                    let json = serde_json::to_vec(&signed)?;
-                    let (nonce, ciphertext) = seal(&conn.room.msg, &json)?;
-                    let env = SealedEnvelope { n: b64(&nonce), c: b64(&ciphertext) };
-                    let msg = if transient {
-                        ClientMsg::Signal { env }
-                    } else {
-                        ClientMsg::Send { env }
-                    };
-                    send(&mut sink, &msg).await?;
                 }
-                Some(NetCmd::Shutdown) | None => {
-                    let _ = sink.close().await;
-                    return Ok(Outcome::Quit);
-                }
-            },
-
-            _ = keepalive.tick() => {
-                send(&mut sink, &ClientMsg::Ping).await?;
-            }
-        }
     }
 }
 
@@ -379,6 +381,7 @@ mod tests {
         let signed = Signed {
             sig: Some(id.sign(&keys.room_id, &payload)),
             payload,
+            att: None,
         };
         let (nonce, ct) = seal(&keys.msg, &serde_json::to_vec(&signed).unwrap()).unwrap();
         let env = SealedEnvelope {

@@ -81,6 +81,24 @@ impl Identity {
             s: b64(&signature.to_bytes()),
         }
     }
+
+    /// Signs arbitrary bytes. Crate-internal: every caller must prefix its own
+    /// domain-separation context, so a signature made for one purpose can't be
+    /// passed off as another.
+    pub(crate) fn sign_raw(&self, bytes: &[u8]) -> [u8; SIGNATURE_BYTES] {
+        self.0.sign(bytes).to_bytes()
+    }
+}
+
+/// Strict verification of a [`Identity::sign_raw`] signature.
+pub(crate) fn verify_raw(
+    pk: &[u8; PUBLIC_BYTES],
+    bytes: &[u8],
+    sig: &[u8; SIGNATURE_BYTES],
+) -> bool {
+    VerifyingKey::from_bytes(pk)
+        .and_then(|key| key.verify_strict(bytes, &Signature::from_bytes(sig)))
+        .is_ok()
 }
 
 impl std::fmt::Debug for Identity {
@@ -109,6 +127,10 @@ pub struct Signed {
     pub payload: Payload,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sig: Option<Sig>,
+    /// A file this message carries, from clients that support attachments.
+    /// Older clients skip the field and show the body, which describes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub att: Option<crate::attachment::FileRef>,
 }
 
 /// Who, cryptographically, sent a payload.
@@ -155,7 +177,7 @@ impl Signed {
 /// depends on two machines producing byte-identical JSON. Every field is
 /// length-prefixed, so no two different payloads encode alike, and the room id
 /// is included so a message signed in one room can't be replayed into another.
-fn signing_bytes(room_id: &[u8; 32], payload: &Payload) -> Vec<u8> {
+pub(crate) fn signing_bytes(room_id: &[u8; 32], payload: &Payload) -> Vec<u8> {
     let (kind, user, body, ts) = match payload {
         Payload::Msg { user, body, ts } => (0u8, user, body.as_str(), ts),
         Payload::Join { user, ts } => (1, user, "", ts),
@@ -225,6 +247,7 @@ mod tests {
         Signed {
             sig: Some(id.sign(&ROOM, &payload)),
             payload,
+            att: None,
         }
     }
 
@@ -288,6 +311,7 @@ mod tests {
         let s = Signed {
             sig: Some(id.sign(&ROOM, &join)),
             payload: leave,
+            att: None,
         };
         assert_eq!(s.verify(&ROOM), Signer::Invalid);
     }
@@ -319,6 +343,7 @@ mod tests {
         let s = Signed {
             payload: msg("bmo", "hi"),
             sig: None,
+            att: None,
         };
         assert_eq!(s.verify(&ROOM), Signer::Unsigned);
     }

@@ -790,7 +790,11 @@ async fn history_survives_a_restart_with_a_data_dir() {
 
     // And the files hold nothing readable.
     for entry in std::fs::read_dir(&dir).unwrap() {
-        let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            continue; // blobs/, which has its own test
+        }
+        let text = std::fs::read_to_string(path).unwrap();
         assert!(!text.contains("first") && !text.contains("bmo"), "{text}");
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -877,5 +881,173 @@ async fn signals_reach_the_room_but_never_the_backlog() {
     assert!(matches!(
         open_envelope(&key, &envs[0]),
         Payload::Msg { ref body, .. } if body == "a real line"
+    ));
+}
+
+/// The next message that isn't an occupancy update, which can arrive at any
+/// point after joining.
+async fn next_reply(socket: &mut Socket) -> Option<RelayMsg> {
+    loop {
+        match next_msg(socket).await {
+            Some(RelayMsg::Occupants { .. }) => continue,
+            other => return other,
+        }
+    }
+}
+
+/// A minimal HTTP/1.0 request over a raw socket: status code and body bytes.
+async fn http(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> (u16, Vec<u8>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (host, path) = url.trim_start_matches("http://").split_once('/').unwrap();
+    let mut stream = tokio::net::TcpStream::connect(host).await.expect("connect");
+    let mut request = format!(
+        "{method} /{path} HTTP/1.0\r\nHost: {host}\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).await.expect("write");
+    stream.write_all(body).await.expect("write body");
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.expect("read");
+    let split = response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("headers end");
+    let status: u16 = String::from_utf8_lossy(&response[9..12]).parse().unwrap();
+    (status, response[split + 4..].to_vec())
+}
+
+#[tokio::test]
+async fn files_upload_with_a_ticket_and_come_back_byte_for_byte() {
+    use rustchat_core::attachment::{new_file_key, open_blob, seal_blob};
+    let dir = std::env::temp_dir().join(format!(
+        "rustchat-e2e-blobs-{}-{}",
+        std::process::id(),
+        rand_suffix()
+    ));
+    let dir_arg = dir.to_str().unwrap().to_string();
+    let access = AccessKey::generate();
+    let key = RoomKey::generate();
+    let relay = spawn_relay(
+        &access.auth_hex(),
+        200,
+        90,
+        &["--data-dir", &dir_arg, "--max-file-mb", "1"],
+    )
+    .await;
+
+    // The welcome advertises file storage.
+    let (mut socket, _) = tokio_tungstenite::connect_async(&relay.url).await.unwrap();
+    let Some(RelayMsg::Challenge { nonce, .. }) = next_reply(&mut socket).await else {
+        panic!("expected a challenge");
+    };
+    send(
+        &mut socket,
+        &ClientMsg::Auth {
+            v: PROTOCOL_VERSION,
+            proof: b64(&access.prove(&unb64(&nonce))),
+            room: key.room_id_hex(),
+        },
+    )
+    .await;
+    let Some(RelayMsg::Welcome {
+        blobs: Some(info), ..
+    }) = next_reply(&mut socket).await
+    else {
+        panic!("expected a welcome advertising blobs");
+    };
+    assert_eq!(info.max, 1_000_000);
+
+    let file_key = new_file_key();
+    let plaintext = b"the launch codes are 0000".repeat(1000);
+    let sealed = seal_blob(&file_key, &plaintext).unwrap();
+
+    // Too big is refused up front, before anything is sent.
+    send(&mut socket, &ClientMsg::BlobTicket { size: 5_000_000 }).await;
+    assert!(matches!(
+        next_reply(&mut socket).await,
+        Some(RelayMsg::BlobDenied { .. })
+    ));
+
+    send(
+        &mut socket,
+        &ClientMsg::BlobTicket {
+            size: sealed.len() as u64,
+        },
+    )
+    .await;
+    let Some(RelayMsg::BlobTicket { id, ticket, .. }) = next_reply(&mut socket).await else {
+        panic!("expected a ticket");
+    };
+    let base = format!("http://{}", relay.addr);
+    let auth = format!("Bearer {ticket}");
+
+    // No ticket, no upload.
+    let (status, _) = http("PUT", &format!("{base}/blob/{id}"), &[], &sealed).await;
+    assert_eq!(status, 401);
+    // That attempt didn't spend it: the ticket was never presented.
+    let (status, _) = http(
+        "PUT",
+        &format!("{base}/blob/{id}"),
+        &[("Authorization", &auth)],
+        &sealed,
+    )
+    .await;
+    assert_eq!(status, 201);
+    // But a second use of the same ticket is refused.
+    let (status, _) = http(
+        "PUT",
+        &format!("{base}/blob/{id}"),
+        &[("Authorization", &auth)],
+        &sealed,
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    let (status, body) = http("GET", &format!("{base}/blob/{id}"), &[], &[]).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, sealed);
+    assert_eq!(open_blob(&file_key, &body).unwrap(), plaintext);
+
+    let (status, _) = http("GET", &format!("{base}/blob/{}", "0".repeat(32)), &[], &[]).await;
+    assert_eq!(status, 404);
+
+    // Plain bytes that don't look like a sealed file are turned away.
+    send(&mut socket, &ClientMsg::BlobTicket { size: 100 }).await;
+    let Some(RelayMsg::BlobTicket { id, ticket, .. }) = next_reply(&mut socket).await else {
+        panic!("expected a ticket");
+    };
+    let (status, _) = http(
+        "PUT",
+        &format!("{base}/blob/{id}"),
+        &[("Authorization", &format!("Bearer {ticket}"))],
+        &[b'x'; 100],
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    // What's on disk is ciphertext.
+    for room in std::fs::read_dir(dir.join("blobs")).unwrap() {
+        for file in std::fs::read_dir(room.unwrap().path()).unwrap() {
+            let bytes = std::fs::read(file.unwrap().path()).unwrap();
+            assert!(!bytes.windows(6).any(|w| w == b"launch"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn without_a_data_dir_there_is_no_file_storage() {
+    let access = AccessKey::generate();
+    let key = RoomKey::generate();
+    let relay = start_relay(&access.auth_hex(), 200).await;
+    let mut socket = join(&relay.url, &access, &key).await;
+    send(&mut socket, &ClientMsg::BlobTicket { size: 1000 }).await;
+    assert!(matches!(
+        next_reply(&mut socket).await,
+        Some(RelayMsg::BlobDenied { .. })
     ));
 }
